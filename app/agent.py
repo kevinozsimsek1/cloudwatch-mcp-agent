@@ -938,6 +938,7 @@ def build_response_card(tool_name: str, data: dict[str, Any]) -> dict[str, Any] 
         "bytes_scanned": data.get("bytes_scanned"),
         "batches": data.get("insights_batches"),
         "status": data.get("status"),
+        "query": data.get("query_string"),
     }
     mode = data.get("response_mode")
     if mode == "analysis":
@@ -1535,7 +1536,7 @@ def parse_explicit_line_limit(message: str) -> int | None:
     """User-requested row count, e.g. '10 tane', '21 ini' — not time windows like 'son 1 saat'."""
     patterns = (
         r"(\d{1,4})\s*(?:'|')?(?:ini|ını|unu|ünü|inde|ında)\b",
-        r"\b(\d{1,4})\s*(?:tane|kayıt|kayit|adet|satır|satir)\b",
+        r"\b(\d{1,4})\s*(?:tane|adet|kay[ıi]t\w*|kayd\w*|sat[ıi]r\w*)",
     )
     for pattern in patterns:
         match = re.search(pattern, message, re.I)
@@ -2051,6 +2052,20 @@ def format_log_analysis_report(data: dict[str, Any]) -> str:
         lines.append("**En çok etkilenen path'ler:**")
         for path, count in sorted(by_path.items(), key=lambda x: (-x[1], x[0]))[:8]:
             lines.append(f"- `{path}`: **{count}** istek")
+        lines.append("")
+
+    by_tenant: dict[tuple[str, str], int] = {}
+    for event in events:
+        domain = str(event.get("tenantDomain") or "").strip()
+        tenant_id = str(event.get("tenantId") or "").strip()
+        if _meaningful_log_field_value(domain) or _meaningful_log_field_value(tenant_id):
+            key = (domain if _meaningful_log_field_value(domain) else "", tenant_id if _meaningful_log_field_value(tenant_id) else "")
+            by_tenant[key] = by_tenant.get(key, 0) + 1
+    if by_tenant:
+        lines.append("**Tenant dağılımı:**")
+        for (domain, tenant_id), count in sorted(by_tenant.items(), key=lambda x: -x[1])[:8]:
+            id_note = f" (tenant id: `{tenant_id}`)" if tenant_id else ""
+            lines.append(f"- {domain or 'tenant'}{id_note}: **{count}** kayıt")
         lines.append("")
 
     if by_status:
@@ -2618,6 +2633,12 @@ def adjust_search_logs_args(message: str, arguments: dict[str, Any]) -> dict[str
 
     max_lines = int(args.get("max_result_lines") or 50)
     args["max_result_lines"] = min(200, max(50, max_lines))
+    explicit = parse_explicit_line_limit(message)
+    if args.get("response_mode") not in {"analysis", "count_only"} and (
+        explicit or wants_show_all_results(message)
+    ):
+        args["response_mode"] = "detail"
+        args["max_result_lines"] = explicit or _MAX_RESULT_LINES
     if args.get("response_mode") == "detail":
         args["max_result_lines"] = max(args["max_result_lines"], 150)
     return args
@@ -2655,16 +2676,16 @@ def adjust_query_log_group_args(message: str, arguments: dict[str, Any]) -> dict
     if args.get("response_mode") == "analysis":
         args["max_result_lines"] = min(200, max(100, max_lines))
     elif args.get("response_mode") == "detail":
-        if re.search(r"tümünü|hepsini|all\s+lines", message, re.I):
-            args["max_result_lines"] = 200
-        else:
-            args["max_result_lines"] = min(200, max(_DETAIL_PREVIEW_LINES, max_lines))
+        args["max_result_lines"] = min(200, max(_DETAIL_PREVIEW_LINES, max_lines))
     else:
         args["max_result_lines"] = min(200, max(50, max_lines))
-    if args.get("response_mode") == "detail" and not re.search(
-        r"tümünü|hepsini|all\s+lines", message, re.I
-    ):
+    if args.get("response_mode") == "detail" and not wants_show_all_results(message):
         args["max_result_lines"] = _DETAIL_PREVIEW_LINES
+    explicit = parse_explicit_line_limit(message)
+    if args.get("response_mode") != "analysis" and (explicit or wants_show_all_results(message)):
+        # "300 kayıt indir" → exactly 300; "tamamını getir" → everything one call can return (500).
+        args["response_mode"] = "detail"
+        args["max_result_lines"] = explicit or _MAX_RESULT_LINES
     return args
 
 
@@ -2823,6 +2844,31 @@ def summarize_message_for_history(content: str) -> str:
     return trim_message_content(content)
 
 
+_SLIM_LOG_KEYS = (
+    "status", "httpMethod", "path", "errorResponseType", "errorMessage", "integrationStatus",
+    "integrationErrorMessage", "integrationLatency", "responseLatency", "tenantDomain", "tenantId",
+    "ip", "userAgent", "body", "m", "message", "msg", "level", "l", "severity_text",
+)
+
+
+def slim_log_message(message: str) -> str:
+    """Key fields of a JSON log line for the model; plain text is cut. Keeps tenantDomain + tenantId."""
+    try:
+        data = json.loads(message)
+    except (json.JSONDecodeError, TypeError):
+        return str(message)[:400]
+    if not isinstance(data, dict):
+        return str(message)[:400]
+    slim = {k: data[k] for k in _SLIM_LOG_KEYS if data.get(k) not in (None, "", "-")}
+    attributes = data.get("attributes") if isinstance(data.get("attributes"), dict) else {}
+    if attributes.get("tenant.id"):
+        slim["tenantId"] = attributes["tenant.id"]
+    for key, value in slim.items():
+        if isinstance(value, str) and len(value) > 240:
+            slim[key] = value[:240]
+    return json.dumps(slim, ensure_ascii=False) if slim else str(message)[:400]
+
+
 def compact_tool_result_for_context(tool_name: str, tool_result: str) -> str:
     """Keep LLM context small after tool calls (mechanical, not intent-based)."""
     srv = _srv()
@@ -2851,7 +2897,7 @@ def compact_tool_result_for_context(tool_name: str, tool_result: str) -> str:
             results = data.get("results") or []
             # Tools return already-formatted dict rows; raw Insights rows are lists.
             rows = [
-                {k: (v[:300] if k == "message" else v) for k, v in row.items() if v}
+                {k: (slim_log_message(v) if k == "message" else v) for k, v in row.items() if v}
                 if isinstance(row, dict)
                 else row
                 for row in results[:20]
@@ -2878,6 +2924,12 @@ def compact_tool_result_for_context(tool_name: str, tool_result: str) -> str:
             }
             payload["match_count"] = data.get("match_count", len(results))
             payload["rows_returned"] = len(results)
+            if data.get("response_mode") == "analysis":
+                # Breakdowns (tenants, paths, status, error patterns) computed from every fetched row.
+                # Raw rows are withheld: the model otherwise ranks from a 20-row sample and contradicts them.
+                payload["analysis_summary"] = format_log_analysis_report(data)[:4000]
+                payload["note"] = "Answer from analysis_summary; its rankings and counts are authoritative."
+                return json.dumps(payload, ensure_ascii=False)
             payload["results"] = rows
             payload["truncated"] = bool(data.get("truncated")) or len(results) > 20
             if data.get("error"):
@@ -3393,6 +3445,8 @@ You handle EVERY message yourself — follow-ups, references and "why" questions
 - Only use log group names that appear in the user's message, the context or earlier tool results —
   never take one from the examples in these instructions.
 - Metrics: call analyze_metric (not get_metric_data) unless the user asks for raw datapoints.
+- "hangi tenant", "hangi IP", "hangi kullanıcı" → response_mode="analysis" on the current group (it returns
+  tenant/IP/path breakdowns); do not ask the user which tenant they mean.
 - "neden", "ne anlama geliyor", "hangi endpoint/path", "ne tür hatalar" → fetch real lines
   (response_mode="analysis" or "detail") in the relevant group, then explain from those lines.
 - After a metric answer, "detay" / "ilgili loglar" → search_logs_across_groups with the context's
@@ -3402,8 +3456,17 @@ You handle EVERY message yourself — follow-ups, references and "why" questions
 ### Writing the reply after tool calls
 - The server already renders the tool data (numbers, tables, log lines) as a card under your text.
   Do NOT repeat tables, lists of groups or log lines.
-- Write 2–4 short sentences in natural Turkish (English if the user wrote English): what was found,
-  what it most likely means, the probable cause if the log lines show one, and one useful next step.
+- Write 2–4 short sentences (English if the user wrote English): what was found, what it most likely
+  means, the probable cause if the log lines show one, and one useful next step.
+- Turkish style: talk like an experienced SRE explaining to a colleague — plain, fluent, active voice.
+  Avoid report/translation language: "tespit edildi", "gerçekleşti", "mevcuttur", "gözlemlenmiştir",
+  "söz konusu", and filler openers like "Evet,".
+  Bad:  "Evet, son 1 saatte sistem genelinde 5xx hataları tespit edildi. En çok 5xx hatası access-logs
+         log grubunda 3 kez gerçekleşti."
+  Good: "Son bir saatte sadece birkaç 5xx var, hepsi API Gateway access log'larında. Sayı az; büyük
+         ihtimalle tekil zaman aşımları — detaya bakarsak hangi endpoint olduğunu görürüz."
+- When you mention a tenant, give its domain and, if the data has it, its tenant id:
+  "safak.eradev.cloud (tenant id: 6b753c65-…)".
 - Use only numbers that appear in tool results; never estimate or compute new figures (no percentages
   or sums you calculated). Sentences containing numbers that are not in the tool results are deleted.
 - No headings, no bullet lists unless comparing two periods or listing fix steps.
@@ -3445,14 +3508,19 @@ _REASONING_LEAK_RE = re.compile(
 )
 _TECH_JARGON_RE = re.compile(
     r"response_mode|search_filter|max_result_lines|log_group_name|query_log_group|"
-    r"search_logs_across_groups|analyze_metric|get_alarm_history|\btool\b|`detail`|`summary`|`analysis`",
+    r"search_logs_across_groups|analyze_metric|get_alarm_history|\btool\b|`detail`|`summary`|`analysis`|"
+    r"tenant_filter|query_string|log_group_name_keywords|max_result_lines",
     re.I,
 )
 _EMPTY_LIST_ITEM_RE = re.compile(r"^\s*(\d+[.)]|[-*•])\s*$")
 
 
+_INTERNAL_MARKER_RE = re.compile(r"\[(?:Önceki|Active session context|Context|Reminder)[^\]]*\]", re.I)
+
+
 def finalize_insight(message: str, text: str) -> str | None:
-    """Last pass: no leaked chain-of-thought, no tool jargon, no hollow list skeletons."""
+    """Last pass: no leaked chain-of-thought, internal notes, tool jargon or hollow list skeletons."""
+    text = _INTERNAL_MARKER_RE.sub("", text or "").strip()
     if not text or _REASONING_LEAK_RE.match(text):
         return None
     if detect_message_language(message) == "tr" and detect_message_language(text) == "en":
@@ -3495,6 +3563,8 @@ def clean_insight(text: str) -> str:
     while lines and lines[-1].rstrip().endswith(":"):
         lines.pop()
     cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    # The model hard-wraps sentences mid-line; join those (keep blank lines and list items).
+    cleaned = re.sub(r"[ \t]*\n(?!\n|\s*(?:\d+[.)]|[-*•])\s)(?<!\n\n)[ \t]*", " ", cleaned)
     return cleaned[:1500]
 
 
@@ -3526,6 +3596,47 @@ def verify_insight_numbers(text: str, sources: list[str]) -> str:
     return "\n".join(kept_lines).strip()
 
 
+# gpt-oss keeps writing report/translation Turkish despite the prompt; smooth the common phrases.
+_PLAIN_TURKISH = (
+    (re.compile(r"^[ \t]*Evet,[ \t]*", re.M), ""),
+    (re.compile(r"\btespit edilmedi\b"), "yok"),
+    (re.compile(r"\btespit edildi\b"), "var"),
+    (re.compile(r"\bkez gerçekleşti\b"), "kez görüldü"),
+    (re.compile(r"\bgerçekleşti\b"), "oldu"),
+    (re.compile(r"\bgözlemlen(?:miştir|di)\b"), "görüldü"),
+    (re.compile(r"\bmevcuttur\b"), "var"),
+)
+
+
+def plain_turkish(text: str) -> str:
+    for pattern, replacement in _PLAIN_TURKISH:
+        text = pattern.sub(replacement, text)
+    # Re-capitalise only where an opener ("Evet,") was removed: the start of a paragraph.
+    return re.sub(r"(\A|\n\n)([a-zçğıöşü])", lambda m: m.group(1) + m.group(2).upper(), text)
+
+
+def annotate_tenant_ids(text: str, tool_results: list[str]) -> str:
+    """Append the real tenant id after each tenant domain the model mentions (first mention only)."""
+    domain_ids: dict[str, str] = {}
+    for result in tool_results:
+        for domain, tenant_id in re.findall(
+            r'\\?"tenantDomain\\?"\s*:\s*\\?"([^"\\]+)\\?"[^{}]*?\\?"tenantId\\?"\s*:\s*\\?"([0-9a-f-]{8,})',
+            result,
+        ):
+            domain_ids.setdefault(domain, tenant_id)
+        for tenant_id, domain in re.findall(
+            r'\\?"tenantId\\?"\s*:\s*\\?"([0-9a-f-]{8,})\\?"[^{}]*?\\?"tenantDomain\\?"\s*:\s*\\?"([^"\\]+)',
+            result,
+        ):
+            domain_ids.setdefault(domain, tenant_id)
+    for domain, tenant_id in domain_ids.items():
+        if tenant_id[:8] in text:
+            continue
+        pattern = re.compile(rf"(`?{re.escape(domain)}`?)(?!\s*\(tenant)")
+        text = pattern.sub(lambda m: f"{m.group(1)} (tenant id: `{tenant_id}`)", text, count=1)
+    return text
+
+
 def compose_llm_first_answer(
     message: str,
     text: str,
@@ -3537,15 +3648,39 @@ def compose_llm_first_answer(
     if not tool_results:
         return {"response": text or build_out_of_scope_reply(message), "tool_calls": tool_calls_made, "iterations": iterations}
 
+    sources = [result for _, _, result in tool_results]
     insight = finalize_insight(
         message,
-        verify_insight_numbers(clean_insight(text), [message] + [result for _, _, result in tool_results]),
+        verify_insight_numbers(clean_insight(text), [message] + sources),
     )
+    if insight:
+        insight = annotate_tenant_ids(plain_turkish(insight), sources)
     data_results = [(name, result) for name, _, result in tool_results if name in _CARD_TOOLS]
     if not data_results:
         return {"response": insight or text, "tool_calls": tool_calls_made, "iterations": iterations}
 
     log_searches = [(n, r) for n, r in data_results if n in {"search_logs_across_groups", "query_log_group"}]
+
+    def _parsed(raw: str) -> dict[str, Any]:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    labels = {str(_parsed(r).get("period_label") or "") for _, r in log_searches}
+    if len(log_searches) >= 2 and len(labels) < 2:
+        # Several looks at the same thing (not a period comparison): show the most informative one.
+        rank = {"analysis": 3, "detail": 2, "summary": 1, "count_only": 1}
+        best = max(
+            enumerate(log_searches),
+            key=lambda item: (rank.get(str(_parsed(item[1][1]).get("response_mode")), 0), item[0]),
+        )[1]
+        direct = try_direct_tool_response(best[0], best[1]) or best[1]
+        return attach_log_context(
+            {"response": direct, "insight": insight, "tool_calls": tool_calls_made, "iterations": iterations},
+            *best,
+        )
     if len(log_searches) >= 2:
         # Comparison / multi-step: show every result; the model's text ties them together.
         sections = [try_direct_tool_response(n, r) or r for n, r in log_searches]
@@ -3590,6 +3725,22 @@ def align_scope_with_context(
       the system (or the services named in the message) instead.
     - "bunların kaçı 403?" right after a single-group answer → stay on that group.
     """
+    if tool_name == "analyze_log_group":
+        # Legacy tool with its own small error sample; answers then contradict the real breakdown.
+        group = arguments.get("log_group_name") or ctx.get("log_group_name")
+        if group:
+            args: dict[str, Any] = {
+                "log_group_name": group,
+                "hours": int(ctx.get("hours") or 1),
+                "search_filter": ctx.get("search_filter") or "errors",
+                "response_mode": "analysis",
+                "max_result_lines": 200,
+            }
+            for key in ("start_time", "end_time", "tenant_filter"):
+                if ctx.get(key):
+                    args[key] = ctx[key]
+            return "query_log_group", args
+
     if tool_name == "get_metric_data":
         # The summarising tool returns the same series plus sum/trend and renders a card.
         allowed = {"namespace", "metric_name", "start_time", "end_time", "statistic", "period", "dimensions", "region"}
@@ -3644,6 +3795,8 @@ def align_scope_with_context(
     return tool_name, arguments
 
 
+MAX_TOOL_CALLS_PER_TURN = 4
+
 _DATA_QUESTION_RE = re.compile(
     r"hangi|nereden|nerede|neden|niye|kaç|göster|detay|listele|endpoint|path|tür|hata|"
     r"which|where|why|how many|show|detail",
@@ -3681,6 +3834,7 @@ async def _run_agent_core(
 
     tool_calls_made: list[dict[str, Any]] = []
     tool_results: list[tuple[str, dict[str, Any], str]] = []
+    executed: set[str] = set()
     nudged = False
     async with CloudWatchMcpSession() as mcp_session:
         for iteration in range(MAX_TOOL_ITERATIONS):
@@ -3689,7 +3843,8 @@ async def _run_agent_core(
                     model=MODEL_NAME,
                     messages=messages,
                     tools=tools,
-                    tool_choice="auto",
+                    # Enough data gathered: make the model write the answer instead of querying again.
+                    tool_choice="none" if len(tool_results) >= MAX_TOOL_CALLS_PER_TURN else "auto",
                     max_tokens=LLM_MAX_TOKENS,
                     temperature=LLM_TEMPERATURE,
                 )
@@ -3711,7 +3866,15 @@ async def _run_agent_core(
                 ):
                     # Follow-up about conversation data answered without fetching: ask the model once more.
                     nudged = True
-                    messages.append({"role": "system", "content": _FETCH_NUDGE})
+                    target = (
+                        f" Current context: log_group_name={ctx.get('log_group_name')}, "
+                        f"search_filter={ctx.get('search_filter')}, hours={ctx.get('hours')}. For questions like "
+                        "'hangi tenant / IP / endpoint / neden' call query_log_group on that group with "
+                        "response_mode=analysis."
+                        if ctx.get("log_group_name")
+                        else ""
+                    )
+                    messages.append({"role": "system", "content": _FETCH_NUDGE + target})
                     continue
                 text = sanitize_user_facing_response(message, humanize_response(assistant_message.content or ""))
                 return compose_llm_first_answer(message, text, tool_results, tool_calls_made, iteration + 1)
@@ -3738,6 +3901,20 @@ async def _run_agent_core(
                     arguments = {}
                 tool_name, arguments = normalize_tool_call(message, tool_name, arguments, keep_llm_args=True)
                 tool_name, arguments = align_scope_with_context(message, tool_name, arguments, ctx, history)
+                signature = json.dumps([tool_name, arguments], sort_keys=True, default=str)
+                if signature in executed:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tool_call.id,
+                            "content": json.dumps(
+                                {"note": "This exact query already ran in this turn; its result is above. Answer now."},
+                                ensure_ascii=False,
+                            ),
+                        }
+                    )
+                    continue
+                executed.add(signature)
                 try:
                     tool_result = await mcp_session.call_tool(tool_name, arguments)
                 except Exception as exc:

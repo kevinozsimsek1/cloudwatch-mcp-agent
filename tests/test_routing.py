@@ -118,3 +118,30 @@ def test_scoped_count_only_status_search():
     assert args["response_mode"] == "count_only"
     assert args["log_group_name_keywords"] == ["api-gateway", "lambda"]
     assert "tenant_filter" not in args
+
+
+@pytest.mark.parametrize(
+    ("message", "count"),
+    [
+        ("300 kayıt indirmek istiyorum", 300),
+        ("132 tane göster", 132),
+        ("son 76 kaydı getir", 76),
+        ("bana 45 kayıtları ver", 45),
+        ("tümünü yaz", 500),
+        ("1000 kayıt getir", 500),
+    ],
+)
+def test_requested_row_count_is_honoured(message, count):
+    from app.agent import adjust_query_log_group_args
+
+    args = adjust_query_log_group_args(message, {"log_group_name": "/aws/x", "hours": 6, "search_filter": "errors"})
+    assert args["response_mode"] == "detail"
+    assert args["max_result_lines"] == count
+
+
+def test_time_window_is_not_a_row_count():
+    from app.agent import adjust_query_log_group_args
+
+    args = adjust_query_log_group_args("son 6 saatte 500 hataları göster", {"log_group_name": "/aws/x"})
+    assert args["max_result_lines"] != 500 or args["search_filter"] == "http_500"
+    assert args["hours"] == 6

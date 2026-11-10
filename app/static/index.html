@@ -1380,6 +1380,44 @@
       .messages { padding: 16px; }
       .input-area { padding: 8px 12px 14px; }
     }
+
+    /* Query popover on the trace line */
+    .sc-trace { position: relative; }
+    .trace-query {
+      position: relative; cursor: help; text-decoration: underline dotted; text-underline-offset: 3px;
+      outline: none;
+    }
+    .trace-query:hover, .trace-query:focus-within { color: var(--text); }
+    .query-pop {
+      display: none; position: absolute; left: 50%; bottom: calc(100% + 10px); transform: translateX(-50%);
+      width: min(560px, 80vw); z-index: 30; padding: 10px 12px; text-align: left; white-space: normal;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      box-shadow: var(--shadow); font-family: "IBM Plex Sans", system-ui, sans-serif; cursor: auto;
+    }
+    .trace-query:hover .query-pop, .trace-query:focus-within .query-pop { display: block; }
+    .query-pop::after {
+      content: ""; position: absolute; left: 50%; top: 100%; transform: translateX(-50%);
+      border: 6px solid transparent; border-top-color: var(--border);
+    }
+    .qp-head {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px;
+      font-size: .7rem; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+    }
+    .qp-copy {
+      font-family: inherit; font-size: .72rem; text-transform: none; letter-spacing: 0; cursor: pointer;
+      padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+    }
+    .qp-copy:hover { border-color: var(--accent); }
+    .query-pop pre {
+      margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto; border-radius: 6px;
+      background: var(--bg); color: var(--text); font-family: "IBM Plex Mono", monospace; font-size: .74rem;
+      line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+    }
+    .qp-meta { display: block; margin-top: 6px; font-size: .72rem; color: var(--muted); }
+    /* The card clips overflow for its old glow line; the popover must be able to leave it. */
+    .smart-card { overflow: visible; }
+    .query-pop span::before, .query-pop .qp-head span::before { content: none !important; }
+    @media (max-width: 640px) { .query-pop { left: 0; transform: none; } .query-pop::after { left: 24px; } }
   </style>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
@@ -1928,6 +1966,10 @@
           } else if (val) {
             result.data._rawMessage = val;
           }
+        } else {
+          // Plain-text lines (Debezium, Java stack traces): the text follows "@message" directly.
+          const firstLine = afterMessage.split("\n")[0].trim();
+          if (firstLine && !firstLine.startsWith("{")) result.data._rawMessage = firstLine;
         }
         const jsonStart = afterMessage.indexOf("{");
         if (jsonStart !== -1) {
@@ -2023,8 +2065,10 @@
       // OpenTelemetry logs carry the text in `body`.
       const rawMessage = String(pick("_rawMessage", "errorMessage", "body", "m", "message", "msg", "log", "mt") || "").trim();
       const exception = String(pick("x", "exception", "Exception", "stack_trace") || "").trim();
+      const tenantId = String(d.tenantId || d["tenant.id"] || d.attributes?.["tenant.id"] || "").trim();
       const fields = [
         ["Tenant", tenant],
+        ["Tenant ID", tenantId && tenantId !== "-" ? tenantId : ""],
         ["IP", d.ip],
         ["Latency", d.responseLatency ? `${d.responseLatency} ms` : ""],
         ["Backend", d.integrationLatency && d.integrationLatency !== "-" ? `${d.integrationLatency} ms` : ""],
@@ -2363,7 +2407,20 @@
     function cardTrace(card, extras) {
       const items = [escapeHtml(card.tool || "")];
       if (card.groups_searched) items.push(`${fmtNum(card.groups_searched)} log grubu`);
-      if (card.batches > 1) items.push(`${card.batches} paralel sorgu`);
+      const queryLabel = card.batches > 1 ? `${card.batches} paralel sorgu` : "1 sorgu";
+      if (card.query) {
+        const range = card.start_time && card.end_time ? `${fmtWhen(card.start_time)} → ${fmtWhen(card.end_time)}` : "";
+        const split = card.batches > 1 ? ` · ${fmtNum(card.groups_searched)} grup, 50'lik gruplar halinde` : "";
+        items.push(`<span class="trace-query" tabindex="0" role="button" aria-label="Çalıştırılan sorguyu göster">${queryLabel}
+          <span class="query-pop" role="tooltip">
+            <span class="qp-head"><span>CloudWatch Logs Insights sorgusu</span>
+              <button type="button" class="qp-copy" data-copy="${escapeHtml(card.query)}">Kopyala</button></span>
+            <pre>${escapeHtml(card.query)}</pre>
+            <span class="qp-meta">${escapeHtml(range)}${split}</span>
+          </span></span>`);
+      } else if (card.batches > 1) {
+        items.push(queryLabel);
+      }
       if (card.bytes_scanned) items.push(`${fmtBytes(card.bytes_scanned)} tarandı`);
       if (card.aggregation === "account-wide") items.push("tüm kaynakların toplamı");
       if (extras.elapsed) items.push(`${extras.elapsed} sn`);
@@ -2728,6 +2785,17 @@
     }
 
     sendBtn.addEventListener("click", () => sendMessage(inputEl.value));
+
+    messagesEl.addEventListener("click", async (e) => {
+      const copyBtn = e.target.closest(".qp-copy");
+      if (!copyBtn) return;
+      e.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(copyBtn.dataset.copy || "");
+        copyBtn.textContent = "Kopyalandı";
+        setTimeout(() => { copyBtn.textContent = "Kopyala"; }, 1500);
+      } catch { /* clipboard blocked: the text is still selectable */ }
+    });
 
     // Suggestion chips, ranking bars and welcome cards all carry data-suggest.
     messagesEl.addEventListener("click", (e) => {

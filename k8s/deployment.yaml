@@ -30,8 +30,8 @@ spec:
     spec:
       serviceAccountName: cloudwatch-agent
       containers:
-        - name: cloudwatch-agent
-          image: 212845026981.dkr.ecr.eu-central-1.amazonaws.com/mcp-llm-cloudwatch:latest
+        - name: cloudwatch-agent                  
+          image: 212845026981.dkr.ecr.eu-central-1.amazonaws.com/mcp-llm-cloudwatch:llm-first-20261027
           imagePullPolicy: Always
           ports:
             - containerPort: 8080
@@ -74,7 +74,7 @@ spec:
             timeoutSeconds: 5
           resources:
             requests:
-              cpu: 250m
+              cpu: 50m
               memory: 512Mi
             limits:
               cpu: "1"

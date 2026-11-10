@@ -171,3 +171,68 @@ def test_clean_insight_drops_group_rows_already_on_card():
         "Hataların çoğu pos-backend istemci bağlantılarından geliyor."
     )
     assert finalize_insight("en çok hata", clean_insight(text)) == "Hataların çoğu pos-backend istemci bağlantılarından geliyor."
+
+
+def test_plain_turkish_smooths_report_phrases():
+    from app.agent import plain_turkish
+
+    text = "Evet, son 1 saatte 84 adet 403 hatası tespit edildi.\nHata 3 kez gerçekleşti. 5xx hatası tespit edilmedi."
+    assert plain_turkish(text) == "Son 1 saatte 84 adet 403 hatası var.\nHata 3 kez görüldü. 5xx hatası yok."
+
+
+def test_tenant_domain_gets_real_tenant_id():
+    import json as _json
+
+    from app.agent import annotate_tenant_ids
+
+    row = {"message": _json.dumps({"status": "403", "tenantDomain": "safak.eradev.cloud", "tenantId": "6b753c65-f257-472f-b5d0-91371f6e0f49"})}
+    result = _json.dumps({"results": [row]})
+    text = "İsteklerin çoğu `safak.eradev.cloud` tenant'ından geliyor; safak.eradev.cloud tekrar ediyor."
+    assert annotate_tenant_ids(text, [result]) == (
+        "İsteklerin çoğu `safak.eradev.cloud` (tenant id: `6b753c65-f257-472f-b5d0-91371f6e0f49`) tenant'ından geliyor; "
+        "safak.eradev.cloud tekrar ediyor."
+    )
+
+
+def test_soft_wrapped_lines_are_joined_without_capitalising_mid_sentence():
+    from app.agent import clean_insight, plain_turkish
+
+    text = "Son 6 saatte 84 kayıt var. \nÇoğu ACCESS_DENIED,  \nkullanıcı yetkilendirme\nengellerini gösteriyor.\n\nEvet, sonra:\n1. ilk\n2. ikinci"
+    assert plain_turkish(clean_insight(text)) == (
+        "Son 6 saatte 84 kayıt var. Çoğu ACCESS_DENIED, kullanıcı yetkilendirme engellerini gösteriyor.\n\n"
+        "Sonra:\n1. ilk\n2. ikinci"
+    )
+
+
+def test_legacy_analyze_log_group_becomes_analysis_query():
+    from app.agent import align_scope_with_context
+
+    name, args = align_scope_with_context(
+        "hangi tenantlardan geliyor?",
+        "analyze_log_group",
+        {"log_group_name": "/aws/x", "start_time": "a", "end_time": "b"},
+        {"log_group_name": "/aws/x", "hours": 6, "search_filter": "http_403"},
+        [],
+    )
+    assert name == "query_log_group"
+    assert args == {"log_group_name": "/aws/x", "hours": 6, "search_filter": "http_403", "response_mode": "analysis", "max_result_lines": 200}
+
+
+def test_repeated_looks_show_the_analysis_card():
+    import json as _json
+
+    base = {"status": "Complete", "log_group_name": "/aws/x", "hours": 6, "search_filter": "http_403", "match_count": 84}
+    detail = _json.dumps({**base, "response_mode": "detail", "results": [{"log_group": "/aws/x", "message": "{}"}]})
+    analysis = _json.dumps({**base, "response_mode": "analysis", "results": [{"log_group": "/aws/x", "message": "{}"}]})
+    result = compose_llm_first_answer(
+        "hangi tenantlardan geliyor?", "",
+        [("query_log_group", {}, analysis), ("query_log_group", {}, detail)], [], 3,
+    )
+    assert result["card"]["kind"] == "analysis"
+
+
+def test_internal_history_notes_never_reach_the_user():
+    from app.agent import finalize_insight
+
+    text = "Debezium connector'ları yeniden başlatılıyor.\n\n[Önceki: /aws/msk-debezium-dev son 6 saat detay gösterildi. Tekrar detay için aynı grubu kullan.]"
+    assert finalize_insight("tümünü yaz", text) == "Debezium connector'ları yeniden başlatılıyor."
