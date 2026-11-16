@@ -31,7 +31,7 @@ spec:
       serviceAccountName: cloudwatch-agent
       containers:
         - name: cloudwatch-agent                  
-          image: 212845026981.dkr.ecr.eu-central-1.amazonaws.com/mcp-llm-cloudwatch:llm-first-20261027
+          image: 212845026981.dkr.ecr.eu-central-1.amazonaws.com/mcp-llm-cloudwatch:llm-first-20261110-45493fb
           imagePullPolicy: Always
           ports:
             - containerPort: 8080
