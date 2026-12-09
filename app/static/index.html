@@ -1385,6 +1385,11 @@
 
     /* Query popover on the trace line */
     .sc-trace { position: relative; }
+    .token-use {
+      display: inline-flex; align-items: center; gap: 4px; cursor: help;
+      font-variant-numeric: tabular-nums; white-space: nowrap;
+    }
+    .token-use svg { opacity: .7; flex: none; }
     .trace-query {
       position: relative; cursor: help; text-decoration: underline dotted; text-underline-offset: 3px;
       outline: none;
@@ -2413,6 +2418,15 @@
       return `<div class="sc-badges">${parts.join("")}</div>`;
     }
 
+    function tokenLabel(usage) {
+      if (!usage || !usage.total_tokens) return "";
+      const parts = [`Girdi: ${fmtNum(usage.prompt_tokens)}`, `Çıktı: ${fmtNum(usage.completion_tokens)}`];
+      if (usage.reasoning_tokens) parts.push(`Düşünme: ${fmtNum(usage.reasoning_tokens)}`);
+      parts.push(`${usage.llm_calls} LLM çağrısı`);
+      const icon = `<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 3 7l9 5 9-5-9-5z"/><path d="m3 12 9 5 9-5M3 17l9 5 9-5"/></svg>`;
+      return `<span class="token-use" title="${parts.join(" · ")}">${icon}${fmtNum(usage.total_tokens)} token</span>`;
+    }
+
     function cardTrace(card, extras) {
       const items = [escapeHtml(card.tool || "")];
       if (card.groups_searched) items.push(`${fmtNum(card.groups_searched)} log grubu`);
@@ -2433,6 +2447,7 @@
       if (card.bytes_scanned) items.push(`${fmtBytes(card.bytes_scanned)} tarandı`);
       if (card.aggregation === "account-wide") items.push("tüm kaynakların toplamı");
       if (extras.elapsed) items.push(`${extras.elapsed} sn`);
+      if (extras.usage && extras.usage.total_tokens) items.push(tokenLabel(extras.usage));
       return `<div class="sc-trace">${items.map(i => `<span>${i}</span>`).join("")}</div>`;
     }
 
@@ -2624,8 +2639,9 @@
           </div>`;
       }
 
-      const metaTag = extras.elapsed
-        ? `<span class="meta-tag">${extras.elapsed}s</span>`
+      const tokens = role === "assistant" ? tokenLabel(extras.usage) : "";
+      const metaTag = extras.elapsed || tokens
+        ? `<span class="meta-tag">${[extras.elapsed ? `${extras.elapsed}s` : "", tokens].filter(Boolean).join(" · ")}</span>`
         : "";
 
       const exportHtml = role === "assistant" ? renderExportButton(extras.log_export) : "";
@@ -2760,6 +2776,7 @@
             card: data.card || null,
             suggestions: data.suggestions || [],
             insight: data.insight || null,
+            usage: data.usage || null,
             created_at: Date.now(),
           },
           true,

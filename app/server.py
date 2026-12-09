@@ -2360,6 +2360,7 @@ class ChatResponse(BaseModel):
     card: dict[str, Any] | None = None
     suggestions: list[str] | None = None
     insight: str | None = None
+    usage: dict[str, int] | None = None
 
 
 @asynccontextmanager

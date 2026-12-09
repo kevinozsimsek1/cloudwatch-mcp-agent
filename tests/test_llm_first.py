@@ -236,3 +236,18 @@ def test_internal_history_notes_never_reach_the_user():
 
     text = "Debezium connector'ları yeniden başlatılıyor.\n\n[Önceki: /aws/msk-debezium-dev son 6 saat detay gösterildi. Tekrar detay için aynı grubu kullan.]"
     assert finalize_insight("tümünü yaz", text) == "Debezium connector'ları yeniden başlatılıyor."
+
+
+def test_token_usage_is_summed_across_llm_calls():
+    from types import SimpleNamespace
+
+    from app.agent import add_usage
+
+    total: dict[str, int] = {}
+    add_usage(total, SimpleNamespace(prompt_tokens=3000, completion_tokens=200, total_tokens=3200,
+                                     completion_tokens_details=SimpleNamespace(reasoning_tokens=120)))
+    add_usage(total, SimpleNamespace(prompt_tokens=4100, completion_tokens=150, total_tokens=4250,
+                                     completion_tokens_details=None))
+    add_usage(total, None)
+    assert total == {"llm_calls": 2, "prompt_tokens": 7100, "completion_tokens": 350,
+                     "total_tokens": 7450, "reasoning_tokens": 120}

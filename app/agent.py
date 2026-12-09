@@ -3802,6 +3802,19 @@ _DATA_QUESTION_RE = re.compile(
     r"which|where|why|how many|show|detail",
     re.I,
 )
+def add_usage(total: dict[str, int], usage: Any) -> None:
+    """Sum the token counts vLLM reports for each completion (all LLM calls of one answer)."""
+    if usage is None:
+        return
+    total["llm_calls"] = total.get("llm_calls", 0) + 1
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        total[key] = total.get(key, 0) + int(getattr(usage, key, 0) or 0)
+    details = getattr(usage, "completion_tokens_details", None)
+    reasoning = int(getattr(details, "reasoning_tokens", 0) or 0) if details else 0
+    if reasoning:
+        total["reasoning_tokens"] = total.get("reasoning_tokens", 0) + reasoning
+
+
 _FETCH_NUDGE = (
     "[Reminder] The user is asking about data from the current conversation. Answer it by calling the "
     "appropriate tool with the context's filter, window and scope — do not answer from memory."
@@ -3811,6 +3824,20 @@ _FETCH_NUDGE = (
 async def _run_agent_core(
     message: str,
     conversation_history: list[dict[str, Any]] | None = None,
+    *,
+    _retry_without_history: bool = False,
+) -> dict[str, Any]:
+    usage: dict[str, int] = {}
+    result = await _agent_turn(message, conversation_history, usage, _retry_without_history=_retry_without_history)
+    if usage and "usage" not in result:
+        result["usage"] = usage
+    return result
+
+
+async def _agent_turn(
+    message: str,
+    conversation_history: list[dict[str, Any]] | None,
+    usage: dict[str, int],
     *,
     _retry_without_history: bool = False,
 ) -> dict[str, Any]:
@@ -3854,6 +3881,7 @@ async def _run_agent_core(
                     logger.warning("Context length exceeded; retrying without history")
                     return await _run_agent_core(message, conversation_history, _retry_without_history=True)
                 raise
+            add_usage(usage, getattr(response, "usage", None))
             assistant_message = response.choices[0].message
 
             if not assistant_message.tool_calls:
